@@ -86,6 +86,56 @@ test('反审核订单的删除与编辑重新生效', async () => {
     assert.equal(await stock(), 10);
 
     const image = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+    const purchaseVoucherDraft = {
+      kind: 'order', type: 'purchase', partyId: String(supplier.id), orderDate: '2026-01-02',
+      paidAmount: '0', paymentMethod: '', paymentVoucher: '', voucherName: '', removeVoucher: false,
+      note: '供应商凭证', lines: [{ productId: product.id, quantity: 1, unitPrice: 5 }],
+      purchaseVouchers: [{ fileName: '采购单.png', dataUrl: image }],
+    };
+    const savedPurchaseDraft = await request('/api/suspended-orders', 'POST', purchaseVoucherDraft, 201);
+    assert.deepEqual((await request('/api/suspended-orders'))[0].purchaseVouchers, purchaseVoucherDraft.purchaseVouchers);
+    const purchaseWithVoucher = await request('/api/orders', 'POST', {
+      ...body('purchase', 1), purchaseVouchers: savedPurchaseDraft.purchaseVouchers,
+      suspendedId: savedPurchaseDraft.suspendedId, suspendedVersion: savedPurchaseDraft.suspendedVersion,
+    }, 201);
+    const purchaseVoucher = (await order(purchaseWithVoucher.id)).purchase_vouchers[0];
+    assert.equal(purchaseVoucher.fileName, '采购单.png');
+    let response = await fetch(`${base}/api/orders/${purchaseWithVoucher.id}/purchase-vouchers/${purchaseVoucher.id}`, { headers: { Cookie: cookie } });
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get('content-type'), /^image\/png/);
+    assert.equal(Buffer.from(await response.arrayBuffer()).toString('base64'), image.split(',')[1]);
+    await request('/api/orders', 'POST', { ...body('sale', 1), purchaseVouchers: purchaseVoucherDraft.purchaseVouchers }, 400);
+    await request('/api/orders', 'POST', { ...body('purchase', 1), purchaseVouchers: Array(5).fill(purchaseVoucherDraft.purchaseVouchers[0]) }, 400);
+    await request('/api/orders', 'POST', { ...body('purchase', 1), purchaseVouchers: [{ fileName: 'bad.png', dataUrl: 'data:image/png;base64,YQ==' }] }, 400);
+    const purchaseBackup = await request('/api/backup');
+    assert.equal(purchaseBackup.data.order_purchase_vouchers.length, 1);
+    const oldBackup = { ...purchaseBackup, data: { ...purchaseBackup.data } };
+    delete oldBackup.data.order_purchase_vouchers;
+    await request('/api/restore', 'POST', oldBackup);
+    assert.deepEqual((await order(purchaseWithVoucher.id)).purchase_vouchers, []);
+    await request('/api/restore', 'POST', purchaseBackup);
+    assert.equal((await order(purchaseWithVoucher.id)).purchase_vouchers[0].fileName, '采购单.png');
+    await request('/api/logout', 'POST', undefined, 204);
+    await request('/api/register', 'POST', { username: 'voucheruser', password: 'Test1234' }, 201);
+    response = await fetch(`${base}/api/orders/${purchaseWithVoucher.id}/purchase-vouchers/${purchaseVoucher.id}`, { headers: { Cookie: cookie } });
+    assert.equal(response.status, 404);
+    await request('/api/login', 'POST', { username: 'testuser', password: 'Test1234' });
+    await request(`/api/orders/${purchaseWithVoucher.id}/audit`, 'POST');
+    await request(`/api/orders/${purchaseWithVoucher.id}/reverse`, 'POST');
+    await request(`/api/orders/${purchaseWithVoucher.id}`, 'PUT', {
+      ...body('purchase', 1, 5), paymentVoucher: image,
+      purchaseVouchers: [purchaseVoucher, { fileName: '新增采购单.png', dataUrl: image }],
+    });
+    assert.equal(Boolean((await order(purchaseWithVoucher.id)).has_voucher), true);
+    assert.deepEqual((await order(purchaseWithVoucher.id)).purchase_vouchers.map((item) => item.fileName), ['采购单.png', '新增采购单.png']);
+    await request(`/api/orders/${purchaseWithVoucher.id}/reverse`, 'POST');
+    await request(`/api/orders/${purchaseWithVoucher.id}`, 'PUT', { ...body('purchase', 1), purchaseVouchers: [] });
+    assert.deepEqual((await order(purchaseWithVoucher.id)).purchase_vouchers, []);
+    response = await fetch(`${base}/api/orders/${purchaseWithVoucher.id}/purchase-vouchers/${purchaseVoucher.id}`, { headers: { Cookie: cookie } });
+    assert.equal(response.status, 404);
+    await request(`/api/orders/${purchaseWithVoucher.id}/reverse`, 'POST');
+    await request(`/api/orders/${purchaseWithVoucher.id}`, 'DELETE');
+
     const voucherSale = await request('/api/orders', 'POST', {
       ...body('sale', 1, 5),
       paymentMethod: '微信',
@@ -232,6 +282,33 @@ test('反审核订单的删除与编辑重新生效', async () => {
     delete backup.data.suspended_orders;
     await request('/api/restore', 'POST', backup);
     assert.deepEqual(await request('/api/suspended-orders'), []);
+
+    const historicalPurchase = await request('/api/orders', 'POST', body('purchase', 1), 201);
+    await request(`/api/orders/${historicalPurchase.id}/audit`, 'POST');
+    const historicalBackup = await request('/api/backup');
+    const movementId = Math.max(0, ...historicalBackup.data.stock_movements.map((item) => item.id)) + 1;
+    const createdAt = '2026-01-02T00:00:00.000Z';
+    historicalBackup.data.inventory_transforms.push({
+      id: 1, number: 'ZZ20260102001', type: 'assembly', date: '2026-01-02',
+      parent_product_id: product.id, parent_product_name: product.name, parent_unit: product.unit,
+      parent_quantity: 1, audited: 1, reversed: 0, voided: 0,
+      prior_parent_cost_cents: 200, prior_parent_stock: 10, note: '', created_at: createdAt,
+    });
+    historicalBackup.data.inventory_transform_items.push({
+      id: 1, transform_id: 1, product_id: emptyProduct.id, product_name: emptyProduct.name,
+      specification: '', unit: emptyProduct.unit, quantity: 1, cost_cents: 200,
+    });
+    historicalBackup.data.stock_movements.push({
+      id: movementId, product_id: product.id, order_id: null, transform_id: 1,
+      kind: 'assembly_output', quantity_delta: 1, note: 'ZZ20260102001', created_at: createdAt,
+      product_name: null, product_unit: null,
+    });
+    await request('/api/restore', 'POST', historicalBackup);
+    const restoredBackup = await request('/api/backup');
+    assert.deepEqual(restoredBackup.data.inventory_transforms, historicalBackup.data.inventory_transforms);
+    assert.deepEqual(restoredBackup.data.inventory_transform_items, historicalBackup.data.inventory_transform_items);
+    assert.deepEqual(restoredBackup.data.stock_movements.find((item) => item.id === movementId), historicalBackup.data.stock_movements.at(-1));
+    assert.match((await request(`/api/orders/${historicalPurchase.id}/reverse`, 'POST', {}, 409)).error, /后续组装\/拆卸单/);
   } finally {
     if (server.exitCode === null) {
       const exited = once(server, 'exit');

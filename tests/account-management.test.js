@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { once } from 'node:events';
 import { test } from 'node:test';
+import Database from 'better-sqlite3';
 
 test('账号管理、一次性恢复码及会话失效', async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'jxc-accounts-test-'));
@@ -73,6 +74,47 @@ test('账号管理、一次性恢复码及会话失效', async () => {
     const adminId = users.users.find((user) => user.username === 'whh').id;
     assert.equal(users.users.find((user) => user.id === adminId).isSuperAdmin, true);
     await admin(`/api/admin/users/${adminId}/enabled`, 'PUT', { enabled: false }, 409);
+
+    const employeePermissions = {
+      inventoryView: true, productManage: false, stocktake: false, stockLoss: false,
+      saleCreate: false, saleAudit: false, receivables: false,
+    };
+    const obsoletePermissions = { assemblyCreate: true, assemblyEdit: true, assemblyAudit: true, assemblyReverse: true };
+    const employee = await admin('/api/ledger/staff', 'POST', {
+      username: 'clerk', password: 'Clerk123', permissions: { ...employeePermissions, ...obsoletePermissions },
+    }, 201);
+    assert.deepEqual(employee.permissions, employeePermissions);
+    assert.deepEqual((await admin('/api/ledger/staff'))[0].permissions, employeePermissions);
+    const accounts = new Database(path.join(directory, 'accounts.sqlite'));
+    try {
+      assert.deepEqual(JSON.parse(accounts.prepare('SELECT permissions_json FROM staff_users WHERE id = ?').get(employee.id).permissions_json), employeePermissions);
+      accounts.prepare('UPDATE staff_users SET permissions_json = ? WHERE id = ?')
+        .run(JSON.stringify({ ...employeePermissions, inventoryView: false, ...obsoletePermissions }), employee.id);
+    } finally { accounts.close(); }
+    const legacyPermissions = { ...employeePermissions, inventoryView: false };
+    assert.deepEqual((await admin('/api/ledger/staff'))[0].permissions, legacyPermissions);
+    assert.deepEqual((await admin('/api/admin/staff')).find((user) => user.id === employee.id).permissions, legacyPermissions);
+    const clerk = client();
+    const clerkAuth = await clerk('/api/login', 'POST', { username: 'clerk', password: 'Clerk123' });
+    assert.deepEqual(clerkAuth.permissions, legacyPermissions);
+    assert.deepEqual((await clerk('/api/init')).products, []);
+    await clerk('/api/products', 'GET', undefined, 403);
+    await clerk('/api/inventory-transforms', 'POST', {}, 403);
+    await admin('/api/inventory-transforms', 'GET', undefined, 410);
+    await admin('/api/inventory-transforms/1/audit', 'POST', {}, 410);
+    await admin(`/api/admin/staff/${employee.id}/permissions`, 'PUT', { permissions: { ...employeePermissions, ...obsoletePermissions } });
+    assert.deepEqual((await admin('/api/admin/staff')).find((user) => user.id === employee.id).permissions, employeePermissions);
+    const updatedAccounts = new Database(path.join(directory, 'accounts.sqlite'), { readonly: true });
+    try {
+      assert.deepEqual(JSON.parse(updatedAccounts.prepare('SELECT permissions_json FROM staff_users WHERE id = ?').get(employee.id).permissions_json), employeePermissions);
+    } finally { updatedAccounts.close(); }
+    const memberEmployee = await member('/api/ledger/staff', 'POST', {
+      username: 'helper', password: 'Helper123', permissions: employeePermissions,
+    }, 201);
+    await admin(`/api/ledger/staff/${memberEmployee.id}/permissions`, 'PUT', { permissions: employeePermissions }, 404);
+    const updatedEmployeePermissions = { ...employeePermissions, saleCreate: true };
+    await member(`/api/ledger/staff/${memberEmployee.id}/permissions`, 'PUT', { permissions: { ...updatedEmployeePermissions, ...obsoletePermissions } });
+    assert.deepEqual((await member('/api/ledger/staff'))[0].permissions, updatedEmployeePermissions);
 
     const anonymous = client();
     await anonymous('/api/recover-password', 'POST', { username: 'member', recoveryCode: 'wrong', password: 'Changed123' }, 401);

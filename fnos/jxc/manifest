@@ -1,5 +1,5 @@
 appname               = fn-jxc
-version               = 1.0.0
+version               = 1.0.1
 display_name          = 商户进销存
 desc                  = 面向小型商贸团队的自托管进销存系统，支持采购、销售、库存、账款、备份及多账号管理。
 platform              = all

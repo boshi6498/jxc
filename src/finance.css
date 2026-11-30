@@ -6,6 +6,18 @@
 .settlement-cell{min-width:150px}
 .settlement-cell>b,.settlement-cell>small{display:block}
 .settlement-cell>small{margin-top:4px;color:#899289;font-size:inherit}
+.settlement-status-line,.settlement-payment-line{display:flex;align-items:center;gap:8px;white-space:nowrap}
+.settlement-status-line .settlement-amount,.settlement-payment-line small{display:inline-block;margin:0}
+.staff-permission-card{padding:18px 0;border-top:1px solid #e8ece6}
+.staff-permission-card .panel-heading{padding:0 20px 14px}
+.staff-permission-card .panel-heading h2{margin:0 0 4px;font-size:16px}
+.staff-permission-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:10px 18px;padding:0 20px 8px}
+.staff-permission-grid label{display:flex;align-items:center;gap:8px;color:#526052;font-size:13px}
+.staff-permission-grid input{accent-color:#537a5b}
+@media(max-width:640px){.staff-permission-card .panel-heading{align-items:flex-start;gap:12px;padding-right:14px;padding-left:14px}.staff-permission-grid{grid-template-columns:1fr;padding-right:14px;padding-left:14px}}
+.settlement-payment-line{margin-top:5px;color:#899289}
+.settlement-payment-line span{color:#687368}
+.stock-loss-head,.stock-loss-line{grid-template-columns:minmax(200px,2fr) minmax(90px,.8fr) minmax(80px,.7fr) minmax(90px,.8fr) 28px}
 .order-form-error{display:flex;align-items:center;gap:7px;margin:12px 0 0;padding:10px 12px;border:1px solid #efc9c1;border-radius:4px;background:#fff7f5;color:#a84133;font-size:17px}
 .order-stock-warning{display:flex;align-items:flex-start;gap:7px;margin:10px 0 2px;padding:9px 11px;border:1px solid #efc9c1;border-radius:4px;background:#fff7f5;color:#a84133;font-size:15px;line-height:1.5}
 .order-stock-warning svg{flex:none;margin-top:3px}

@@ -55,16 +55,23 @@ const schema = `
   CREATE TABLE IF NOT EXISTS customer_receipt_vouchers (receipt_id INTEGER PRIMARY KEY REFERENCES customer_receipts(id) ON DELETE CASCADE, mime_type TEXT NOT NULL, data_base64 TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS supplier_payments (id INTEGER PRIMARY KEY AUTOINCREMENT, supplier_id INTEGER NOT NULL, date TEXT NOT NULL, total_cents INTEGER NOT NULL, payment_method TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
   CREATE TABLE IF NOT EXISTS supplier_payment_allocations (id INTEGER PRIMARY KEY AUTOINCREMENT, payment_id INTEGER NOT NULL REFERENCES supplier_payments(id) ON DELETE CASCADE, order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE, amount_cents INTEGER NOT NULL CHECK(amount_cents > 0), UNIQUE(payment_id, order_id));
-  CREATE TABLE IF NOT EXISTS order_items (id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE, product_id INTEGER REFERENCES products(id), product_name TEXT NOT NULL, specification TEXT NOT NULL DEFAULT '', unit TEXT NOT NULL, quantity REAL NOT NULL CHECK(quantity > 0), unit_price_cents INTEGER NOT NULL, cost_cents INTEGER NOT NULL DEFAULT 0, subtotal_cents INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS order_items (id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE, product_id INTEGER REFERENCES products(id), product_name TEXT NOT NULL, specification TEXT NOT NULL DEFAULT '', unit TEXT NOT NULL, quantity REAL NOT NULL CHECK(quantity > 0), unit_price_cents INTEGER NOT NULL, cost_cents INTEGER NOT NULL DEFAULT 0, subtotal_cents INTEGER NOT NULL, prior_cost_cents INTEGER, prior_stock REAL);
   CREATE TABLE IF NOT EXISTS order_vouchers (order_id INTEGER PRIMARY KEY REFERENCES orders(id) ON DELETE CASCADE, mime_type TEXT NOT NULL, data_base64 TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS order_sales_lists (id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE, file_name TEXT NOT NULL, mime_type TEXT NOT NULL, data_base64 TEXT NOT NULL);
+  CREATE TABLE IF NOT EXISTS order_purchase_vouchers (id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE, file_name TEXT NOT NULL, mime_type TEXT NOT NULL, data_base64 TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS suspended_orders (id TEXT PRIMARY KEY, version INTEGER NOT NULL DEFAULT 1, data TEXT NOT NULL);
-  CREATE TABLE IF NOT EXISTS stock_movements (id INTEGER PRIMARY KEY AUTOINCREMENT, product_id INTEGER REFERENCES products(id), order_id INTEGER REFERENCES orders(id), kind TEXT NOT NULL, quantity_delta REAL NOT NULL, note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, product_name TEXT, product_unit TEXT);
+  CREATE TABLE IF NOT EXISTS inventory_transforms (id INTEGER PRIMARY KEY AUTOINCREMENT, number TEXT NOT NULL UNIQUE, type TEXT NOT NULL CHECK(type IN ('assembly','disassembly')), date TEXT NOT NULL, parent_product_id INTEGER REFERENCES products(id), parent_product_name TEXT NOT NULL, parent_unit TEXT NOT NULL, parent_quantity REAL NOT NULL CHECK(parent_quantity > 0), audited INTEGER NOT NULL DEFAULT 0, reversed INTEGER NOT NULL DEFAULT 0, voided INTEGER NOT NULL DEFAULT 0, prior_parent_cost_cents INTEGER, prior_parent_stock REAL, note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+  CREATE TABLE IF NOT EXISTS inventory_transform_items (id INTEGER PRIMARY KEY AUTOINCREMENT, transform_id INTEGER NOT NULL REFERENCES inventory_transforms(id) ON DELETE CASCADE, product_id INTEGER REFERENCES products(id), product_name TEXT NOT NULL, specification TEXT NOT NULL DEFAULT '', unit TEXT NOT NULL, quantity REAL NOT NULL CHECK(quantity > 0), cost_cents INTEGER NOT NULL DEFAULT 0);
+  CREATE TABLE IF NOT EXISTS stock_movements (id INTEGER PRIMARY KEY AUTOINCREMENT, product_id INTEGER REFERENCES products(id), order_id INTEGER REFERENCES orders(id), transform_id INTEGER REFERENCES inventory_transforms(id), kind TEXT NOT NULL, quantity_delta REAL NOT NULL, note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, product_name TEXT, product_unit TEXT);
   CREATE TABLE IF NOT EXISTS stocktakes (id INTEGER PRIMARY KEY AUTOINCREMENT, number TEXT NOT NULL UNIQUE, date TEXT NOT NULL, category_id INTEGER REFERENCES categories(id), note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
   CREATE TABLE IF NOT EXISTS stocktake_items (id INTEGER PRIMARY KEY AUTOINCREMENT, stocktake_id INTEGER NOT NULL REFERENCES stocktakes(id) ON DELETE CASCADE, product_id INTEGER REFERENCES products(id), product_name TEXT NOT NULL, expected REAL NOT NULL, counted REAL NOT NULL, difference REAL NOT NULL);
+  CREATE TABLE IF NOT EXISTS stock_losses (id INTEGER PRIMARY KEY AUTOINCREMENT, number TEXT NOT NULL UNIQUE, date TEXT NOT NULL, audited INTEGER NOT NULL DEFAULT 0, total_cents INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+  CREATE TABLE IF NOT EXISTS stock_loss_items (id INTEGER PRIMARY KEY AUTOINCREMENT, stock_loss_id INTEGER NOT NULL REFERENCES stock_losses(id) ON DELETE CASCADE, product_id INTEGER REFERENCES products(id), product_name TEXT NOT NULL, specification TEXT NOT NULL DEFAULT '', unit TEXT NOT NULL, quantity REAL NOT NULL CHECK(quantity > 0), cost_cents INTEGER NOT NULL DEFAULT 0);
+  CREATE TABLE IF NOT EXISTS stock_loss_vouchers (stock_loss_id INTEGER PRIMARY KEY REFERENCES stock_losses(id) ON DELETE CASCADE, file_name TEXT NOT NULL, mime_type TEXT NOT NULL, data_base64 TEXT NOT NULL);
   CREATE INDEX IF NOT EXISTS orders_type_date_idx ON orders(type, date DESC, id DESC);
   CREATE INDEX IF NOT EXISTS order_items_order_idx ON order_items(order_id);
   CREATE INDEX IF NOT EXISTS stock_movements_product_idx ON stock_movements(product_id, id DESC);
+  CREATE INDEX IF NOT EXISTS inventory_transforms_date_idx ON inventory_transforms(date DESC, id DESC);
 `;
 const initialSettings = {
   systemName: '商户进销存',
@@ -80,7 +87,7 @@ function initializeUserDatabase(connection) {
   if (movementColumns.find((column) => column.name === 'product_id').notnull) {
     connection.transaction(() => {
       connection.exec(`
-        CREATE TABLE stock_movements_migrated (id INTEGER PRIMARY KEY AUTOINCREMENT, product_id INTEGER REFERENCES products(id), order_id INTEGER REFERENCES orders(id), kind TEXT NOT NULL, quantity_delta REAL NOT NULL, note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, product_name TEXT, product_unit TEXT);
+        CREATE TABLE stock_movements_migrated (id INTEGER PRIMARY KEY AUTOINCREMENT, product_id INTEGER REFERENCES products(id), order_id INTEGER REFERENCES orders(id), transform_id INTEGER REFERENCES inventory_transforms(id), kind TEXT NOT NULL, quantity_delta REAL NOT NULL, note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, product_name TEXT, product_unit TEXT);
         INSERT INTO stock_movements_migrated (id, product_id, order_id, kind, quantity_delta, note, created_at)
           SELECT id, product_id, order_id, kind, quantity_delta, note, created_at FROM stock_movements;
         DROP TABLE stock_movements;
@@ -88,6 +95,9 @@ function initializeUserDatabase(connection) {
         CREATE INDEX stock_movements_product_idx ON stock_movements(product_id, id DESC);
       `);
     })();
+  }
+  if (!connection.prepare('PRAGMA table_info(stock_movements)').all().some((column) => column.name === 'transform_id')) {
+    connection.exec('ALTER TABLE stock_movements ADD COLUMN transform_id INTEGER REFERENCES inventory_transforms(id)');
   }
   const orderColumns = new Set(connection.prepare('PRAGMA table_info(orders)').all().map((column) => column.name));
   if (!orderColumns.has('paid_cents')) {
@@ -117,6 +127,8 @@ function initializeUserDatabase(connection) {
     connection.exec(`UPDATE order_items
       SET cost_cents = COALESCE((SELECT products.cost_cents FROM products WHERE products.id = order_items.product_id), 0)`);
   }
+  if (!orderItemColumns.has('prior_cost_cents')) connection.exec('ALTER TABLE order_items ADD COLUMN prior_cost_cents INTEGER');
+  if (!orderItemColumns.has('prior_stock')) connection.exec('ALTER TABLE order_items ADD COLUMN prior_stock REAL');
   const productColumns = new Set(connection.prepare('PRAGMA table_info(products)').all().map((column) => column.name));
   if (!productColumns.has('stock_alert_enabled')) {
     connection.exec('ALTER TABLE products ADD COLUMN stock_alert_enabled INTEGER NOT NULL DEFAULT 1');
@@ -148,6 +160,18 @@ accountsDb.exec(`CREATE TABLE IF NOT EXISTS users (
   database_file TEXT NOT NULL UNIQUE,
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 )`);
+accountsDb.exec(`CREATE TABLE IF NOT EXISTS staff_users (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  owner_user_id INTEGER NOT NULL,
+  username TEXT NOT NULL COLLATE NOCASE UNIQUE,
+  salt TEXT NOT NULL,
+  password_hash TEXT NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  session_version INTEGER NOT NULL DEFAULT 0,
+  must_change_password INTEGER NOT NULL DEFAULT 0,
+  permissions_json TEXT NOT NULL DEFAULT '{"inventoryView":false,"productManage":false,"stocktake":false,"stockLoss":false,"saleCreate":false,"saleAudit":false,"receivables":false}',
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+)`);
 const accountColumns = new Set(accountsDb.prepare('PRAGMA table_info(users)').all().map((column) => column.name));
 if (!accountColumns.has('enabled')) accountsDb.exec('ALTER TABLE users ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1');
 if (!accountColumns.has('session_version')) accountsDb.exec('ALTER TABLE users ADD COLUMN session_version INTEGER NOT NULL DEFAULT 0');
@@ -168,7 +192,7 @@ function hashPassword(password, salt = crypto.randomBytes(16).toString('hex')) {
   return { salt, hash: crypto.scryptSync(password, salt, 64).toString('hex') };
 }
 function setSessionCookie(res, user) {
-  const token = Buffer.from(JSON.stringify({ uid: user.id, ver: user.session_version, exp: Date.now() + sessionDuration })).toString('base64url');
+  const token = Buffer.from(JSON.stringify({ uid: user.id, kind: user.kind || 'account', ver: user.session_version, exp: Date.now() + sessionDuration })).toString('base64url');
   const secure = process.env.COOKIE_SECURE === 'true' ? '; Secure' : '';
   res.setHeader('Set-Cookie', `${cookieName}=${token}.${sessionSignature(token)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${sessionDuration / 1000}${secure}`);
 }
@@ -181,13 +205,30 @@ if (appPassword && accountsDb.prepare('SELECT COUNT(*) AS count FROM users').get
 const app = express();
 app.disable('x-powered-by');
 app.use('/api', (_req, res, next) => { res.setHeader('Cache-Control', 'no-store'); next(); });
-app.use(express.json({ limit: '30mb' }));
+app.use(express.json({ limit: '40mb' }));
 const asyncRoute = (handler) => (req, res, next) => Promise.resolve(handler(req, res, next)).catch(next);
 const integerId = (value) => /^\d+$/.test(String(value)) && Number(value) > 0 ? Number(value) : null;
 const text = (value, max = 500) => typeof value === 'string' ? value.trim().slice(0, max) : '';
 function sessionSignature(token) { return crypto.createHmac('sha256', appSecret).update(token).digest('base64url'); }
 const validPassword = (password) => typeof password === 'string' && password.length >= 8 && password.length <= 64 && /[A-Za-z]/.test(password) && /\d/.test(password) && /^[A-Za-z\d]+$/.test(password);
 const isSuperAdmin = (user) => Boolean(superAdmin && user.username.toLowerCase() === superAdmin);
+const permissionKeys = ['inventoryView', 'productManage', 'stocktake', 'stockLoss', 'saleCreate', 'saleAudit', 'receivables'];
+const allPermissions = Object.fromEntries(permissionKeys.map((key) => [key, true]));
+function parsePermissions(value) {
+  try {
+    const parsed = JSON.parse(value || '{}');
+    return Object.fromEntries(permissionKeys.map((key) => [key, parsed[key] === true]));
+  } catch {
+    return Object.fromEntries(permissionKeys.map((key) => [key, false]));
+  }
+}
+function employeePermissions(user) {
+  return user.kind === 'staff' ? parsePermissions(user.permissions_json) : allPermissions;
+}
+function validPermissions(value) {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    && permissionKeys.every((key) => typeof value[key] === 'boolean');
+}
 const recoveryHash = (code) => crypto.createHash('sha256').update(code).digest('hex');
 function newRecoveryCode() { return crypto.randomBytes(24).toString('hex'); }
 function passwordMatches(user, password) {
@@ -231,17 +272,28 @@ function sessionUser(req) {
   try {
     const session = JSON.parse(Buffer.from(token, 'base64url').toString());
     if (!Number.isInteger(session.uid) || !Number.isFinite(session.exp) || session.exp <= Date.now()) return null;
+    if ((session.kind || 'account') === 'staff') {
+      const user = accountsDb.prepare(`SELECT staff_users.id, staff_users.username, staff_users.enabled, staff_users.session_version,
+        staff_users.must_change_password, staff_users.permissions_json, staff_users.owner_user_id,
+        users.database_file
+        FROM staff_users JOIN users ON users.id = staff_users.owner_user_id
+        WHERE staff_users.id = ?`).get(session.uid);
+      return user && user.enabled && (session.ver ?? 0) === user.session_version
+        ? { ...user, kind: 'staff' }
+        : null;
+    }
     const user = accountsDb.prepare('SELECT id, username, database_file, enabled, session_version, must_change_password FROM users WHERE id = ?').get(session.uid);
-    return user && user.enabled && (session.ver ?? 0) === user.session_version ? user : null;
+    return user && user.enabled && (session.ver ?? 0) === user.session_version ? { ...user, kind: 'account', owner_user_id: user.id } : null;
   } catch { return null; }
 }
 function userDatabase(user) {
-  if (!userDatabases.has(user.id)) {
+  const ownerId = user.owner_user_id || user.id;
+  if (!userDatabases.has(ownerId)) {
     const connection = new Database(path.join(dataDirectory, user.database_file));
     initializeUserDatabase(connection);
-    userDatabases.set(user.id, connection);
+    userDatabases.set(ownerId, connection);
   }
-  return userDatabases.get(user.id);
+  return userDatabases.get(ownerId);
 }
 function requireSession(req, res, next) {
   const user = sessionUser(req);
@@ -298,31 +350,31 @@ function saveOrderVoucher(orderId, voucher) {
       .run(orderId, voucher.mimeType, voucher.dataBase64);
   }
 }
-function parseSalesListVouchers(value) {
-  if (!Array.isArray(value) || value.length > 4) return { error: '销售清单最多可上传 4 张图片' };
+function parseOrderAttachments(value, label) {
+  if (!Array.isArray(value) || value.length > 4) return { error: `${label}最多可上传 4 张图片` };
   const items = [];
   for (const item of value) {
-    if (!item || typeof item.fileName !== 'string' || !item.fileName.trim() || item.fileName.length > 255) return { error: '销售清单文件名无效' };
+    if (!item || typeof item.fileName !== 'string' || !item.fileName.trim() || item.fileName.length > 255) return { error: `${label}文件名无效` };
     if (item.id !== undefined) {
-      if (!Number.isSafeInteger(Number(item.id)) || Number(item.id) <= 0) return { error: '销售清单凭证无效' };
+      if (!Number.isSafeInteger(Number(item.id)) || Number(item.id) <= 0) return { error: `${label}无效` };
       items.push({ id: Number(item.id), fileName: item.fileName.trim() });
       continue;
     }
     const voucher = parsePaymentVoucher(item.dataUrl);
-    if (voucher?.error) return { error: '销售清单只支持 JPG、PNG 或 WebP 图片，且每张不能超过 5 MB' };
+    if (voucher?.error) return { error: `${label}只支持 JPG、PNG 或 WebP 图片，且每张不能超过 5 MB` };
     items.push({ fileName: item.fileName.trim(), ...voucher });
   }
   return { items };
 }
-function saveOrderSalesLists(orderId, items) {
-  const existing = db.prepare('SELECT id FROM order_sales_lists WHERE order_id = ?').all(orderId);
+function saveOrderAttachments(orderId, items, table, label) {
+  const existing = db.prepare(`SELECT id FROM ${table} WHERE order_id = ?`).all(orderId);
   const allowedIds = new Set(existing.map((row) => row.id));
-  if (items.some((item) => item.id && !allowedIds.has(item.id))) throw new Error('销售清单凭证无效');
+  if (items.some((item) => item.id && !allowedIds.has(item.id))) throw new Error(`${label}无效`);
   const keepIds = items.filter((item) => item.id).map((item) => item.id);
-  if (keepIds.length !== new Set(keepIds).size) throw new Error('销售清单凭证重复');
-  if (keepIds.length) db.prepare(`DELETE FROM order_sales_lists WHERE order_id = ? AND id NOT IN (${keepIds.map(() => '?').join(',')})`).run(orderId, ...keepIds);
-  else db.prepare('DELETE FROM order_sales_lists WHERE order_id = ?').run(orderId);
-  const insert = db.prepare('INSERT INTO order_sales_lists (order_id,file_name,mime_type,data_base64) VALUES (?,?,?,?)');
+  if (keepIds.length !== new Set(keepIds).size) throw new Error(`${label}重复`);
+  if (keepIds.length) db.prepare(`DELETE FROM ${table} WHERE order_id = ? AND id NOT IN (${keepIds.map(() => '?').join(',')})`).run(orderId, ...keepIds);
+  else db.prepare(`DELETE FROM ${table} WHERE order_id = ?`).run(orderId);
+  const insert = db.prepare(`INSERT INTO ${table} (order_id,file_name,mime_type,data_base64) VALUES (?,?,?,?)`);
   for (const item of items) if (!item.id) insert.run(orderId, item.fileName, item.mimeType, item.dataBase64);
 }
 function entityRoutes(name, requiredField) {
@@ -361,14 +413,14 @@ function entityRoutes(name, requiredField) {
             values = contactValues(row, requiredField);
           }
           if (!values) throw new Error(name === 'products' ? '商品名称、单位、价格或库存无效' : '名称不能为空');
-          if (name === 'products') assertProductSkuAvailable(values.sku);
+          if (name === 'products') assertProductAvailable(values);
           const columns = Object.keys(values);
           db.prepare(`INSERT INTO ${table} (${columns.join(',')}) VALUES (${columns.map(() => '?').join(',')})`).run(...Object.values(values));
         }
       })();
       return res.status(201).json({ imported: rows.length });
     } catch (error) {
-      const message = error.code === 'SQLITE_CONSTRAINT_UNIQUE' ? '商品已存在：商品编码已被使用' : error.message;
+      const message = error.code === 'SQLITE_CONSTRAINT_UNIQUE' ? '该商品已存在' : error.message;
       return sendError(res, `第 ${rowNumber} 条记录导入失败：${message}；本次未导入任何资料`);
     }
   });
@@ -377,12 +429,12 @@ function entityRoutes(name, requiredField) {
     const values = name === 'products' ? productValues(body) : contactValues(body, requiredField);
     if (!values) return sendError(res, name === 'products' ? '请填写商品名称、单位及有效价格' : '请填写必填名称');
     try {
-      if (name === 'products') assertProductSkuAvailable(values.sku);
+      if (name === 'products') assertProductAvailable(values);
       const columns = Object.keys(values);
       const result = db.prepare(`INSERT INTO ${table} (${columns.join(',')}) VALUES (${columns.map(() => '?').join(',')})`).run(...Object.values(values));
       const row = db.prepare(`SELECT * FROM ${table} WHERE id = ?`).get(result.lastInsertRowid);
       return res.status(201).json(name === 'products' ? serializeProduct(row) : row);
-    } catch (error) { return sendError(res, error.code === 'SQLITE_CONSTRAINT_UNIQUE' ? '商品已存在：商品编码已被使用' : error.message); }
+    } catch (error) { return sendError(res, error.code === 'SQLITE_CONSTRAINT_UNIQUE' ? '该商品已存在' : error.message); }
   });
   app.put(`/api/${name}/:id`, (req, res) => {
     const id = integerId(req.params.id);
@@ -394,13 +446,13 @@ function entityRoutes(name, requiredField) {
     const values = name === 'products' ? productValues(body) : contactValues(body, requiredField);
     if (!values) return sendError(res, name === 'products' ? '请填写商品名称、单位及有效价格' : '请填写必填名称');
     try {
-      if (name === 'products') assertProductSkuAvailable(values.sku, id);
+      if (name === 'products') assertProductAvailable(values, id);
       const columns = Object.keys(values);
       const result = db.prepare(`UPDATE ${table} SET ${columns.map((column) => `${column} = ?`).join(',')} WHERE id = ?`).run(...Object.values(values), id);
       if (!result.changes) return sendError(res, '记录不存在', 404);
       const row = db.prepare(`SELECT * FROM ${table} WHERE id = ?`).get(id);
       return res.json(name === 'products' ? serializeProduct(row) : row);
-    } catch (error) { return sendError(res, error.code === 'SQLITE_CONSTRAINT_UNIQUE' ? '商品已存在：商品编码已被使用' : error.message); }
+    } catch (error) { return sendError(res, error.code === 'SQLITE_CONSTRAINT_UNIQUE' ? '该商品已存在' : error.message); }
   });
   app.delete(`/api/${name}/:id`, (req, res) => {
     const id = integerId(req.params.id);
@@ -408,7 +460,11 @@ function entityRoutes(name, requiredField) {
     if (name === 'products') {
       const product = db.prepare('SELECT name, unit FROM products WHERE id = ?').get(id);
       if (!product) return sendError(res, '记录不存在', 404);
-      const referenced = db.prepare('SELECT 1 FROM order_items WHERE product_id = ? UNION SELECT 1 FROM stocktake_items WHERE product_id = ? LIMIT 1').get(id, id);
+      const referenced = db.prepare(`SELECT 1 FROM order_items WHERE product_id = ?
+        UNION SELECT 1 FROM stocktake_items WHERE product_id = ?
+        UNION SELECT 1 FROM stock_loss_items WHERE product_id = ?
+        UNION SELECT 1 FROM inventory_transform_items WHERE product_id = ?
+        UNION SELECT 1 FROM inventory_transforms WHERE parent_product_id = ? LIMIT 1`).get(id, id, id, id, id);
       if (referenced) return sendError(res, '该商品已有业务记录，不能删除；可将库存调整为 0', 409);
       db.transaction(() => {
         db.prepare('UPDATE stock_movements SET product_name = ?, product_unit = ?, product_id = NULL WHERE product_id = ?').run(product.name, product.unit, id);
@@ -436,11 +492,9 @@ function nextProductSku() {
   }
   return sku;
 }
-function assertProductSkuAvailable(sku, excludedId = null) {
-  const existing = excludedId
-    ? db.prepare('SELECT id FROM products WHERE sku = ? COLLATE NOCASE AND id != ?').get(sku, excludedId)
-    : db.prepare('SELECT id FROM products WHERE sku = ? COLLATE NOCASE').get(sku);
-  if (existing) throw new Error('商品已存在：商品编码已被使用');
+function assertProductAvailable({ sku, name }, excludedId = null) {
+  const existing = db.prepare('SELECT id FROM products WHERE (sku = ? COLLATE NOCASE OR name = ? COLLATE NOCASE) AND id != ?').get(sku, name, excludedId ?? 0);
+  if (existing) throw new Error('该商品已存在');
 }
 function productValues(body) {
   const name = text(body.name, 120);
@@ -461,13 +515,14 @@ function productValues(body) {
 app.get('/api/health', (_req, res) => res.json({ status: 'ok' }));
 app.get('/api/auth', (req, res) => {
   const user = sessionUser(req);
-  return res.json({ authenticated: Boolean(user), username: user?.username || '', isSuperAdmin: user ? isSuperAdmin(user) : false, mustChangePassword: Boolean(user?.must_change_password) });
+  return res.json({ authenticated: Boolean(user), username: user?.username || '', isSuperAdmin: user ? isSuperAdmin(user) : false, isLedgerAdmin: user?.kind === 'account', permissions: user ? employeePermissions(user) : null, mustChangePassword: Boolean(user?.must_change_password) });
 });
 app.post('/api/register', (req, res) => {
   const username = typeof req.body?.username === 'string' ? req.body.username.trim().toLowerCase() : '';
   const password = req.body?.password;
   if (!/^[a-z0-9_-]{3,32}$/.test(username)) return sendError(res, '账号名须为 3-32 位字母、数字、下划线或连字符');
   if (username === superAdmin && !accountsDb.prepare('SELECT id FROM users WHERE username = ?').get(username)) return sendError(res, '该账号名已保留，请联系系统管理员', 409);
+  if (accountsDb.prepare('SELECT id FROM staff_users WHERE username = ?').get(username)) return sendError(res, '该账号名已被注册', 409);
   if (!validPassword(password)) {
     return sendError(res, '密码须为 8-64 位，且同时包含字母和数字');
   }
@@ -488,7 +543,7 @@ app.post('/api/register', (req, res) => {
       throw error;
     }
     setSessionCookie(res, user);
-    return res.status(201).json({ authenticated: true, username: user.username, isSuperAdmin: isSuperAdmin(user), recoveryCode });
+    return res.status(201).json({ authenticated: true, username: user.username, isSuperAdmin: isSuperAdmin(user), isLedgerAdmin: true, permissions: allPermissions, recoveryCode });
   } catch (error) {
     if (error.code === 'SQLITE_CONSTRAINT_UNIQUE') return sendError(res, '该账号名已被注册', 409);
     console.error(error);
@@ -498,10 +553,14 @@ app.post('/api/register', (req, res) => {
 app.post('/api/login', limitAuthAttempts, (req, res) => {
   const username = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
   const password = req.body?.password;
-  const user = accountsDb.prepare('SELECT id, username, salt, password_hash, database_file, enabled, session_version, must_change_password FROM users WHERE username = ?').get(username);
+  const account = accountsDb.prepare('SELECT id, username, salt, password_hash, database_file, enabled, session_version, must_change_password FROM users WHERE username = ?').get(username);
+  const staff = account ? null : accountsDb.prepare('SELECT id, username, salt, password_hash, enabled, session_version, must_change_password, permissions_json FROM staff_users WHERE username = ?').get(username);
+  const user = account
+    ? { ...account, kind: 'account', owner_user_id: account.id }
+    : staff ? { ...staff, kind: 'staff' } : null;
   if (!user || !user.enabled || !passwordMatches(user, password)) return sendError(res, '账号或密码不正确', 401);
   setSessionCookie(res, user);
-  return res.json({ authenticated: true, username: user.username, isSuperAdmin: isSuperAdmin(user), mustChangePassword: Boolean(user.must_change_password) });
+  return res.json({ authenticated: true, username: user.username, isSuperAdmin: isSuperAdmin(user), isLedgerAdmin: user.kind === 'account', permissions: employeePermissions(user), mustChangePassword: Boolean(user.must_change_password) });
 });
 app.post('/api/recover-password', limitAuthAttempts, (req, res) => {
   const username = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
@@ -525,7 +584,70 @@ app.post('/api/logout', (_req, res) => {
   return res.status(204).end();
 });
 app.use('/api', requireSession);
+function hasPermission(user, ...keys) {
+  const permissions = employeePermissions(user);
+  return keys.some((key) => permissions[key]);
+}
+app.use('/api', (req, res, next) => {
+  if (req.user.kind !== 'staff') return next();
+  const path = req.originalUrl.split('?')[0];
+  const method = req.method;
+  const inventoryRead = hasPermission(req.user, 'inventoryView', 'productManage', 'stocktake', 'stockLoss');
+  const salesRead = hasPermission(req.user, 'saleCreate', 'saleAudit', 'receivables');
+  const fail = () => sendError(res, '没有访问此功能的权限', 403);
+  if (method === 'POST' && path === '/api/account/change-password') return next();
+  if (method === 'GET' && path === '/api/init') return next();
+  if (method === 'GET' && path === '/api/orders') return salesRead ? next() : fail();
+  if (method === 'GET' && path === '/api/products') return inventoryRead || salesRead ? next() : fail();
+  if (method === 'GET' && path === '/api/customers') return salesRead ? next() : fail();
+  if (method === 'GET' && path === '/api/categories') return inventoryRead ? next() : fail();
+  if (method === 'GET' && path === '/api/units') return hasPermission(req.user, 'productManage') ? next() : fail();
+  if (method === 'GET' && (path === '/api/stock' || path === '/api/stock/movements')) return hasPermission(req.user, 'inventoryView') ? next() : fail();
+  if (method === 'GET' && path === '/api/stocktakes') return hasPermission(req.user, 'stocktake') ? next() : fail();
+  if (method === 'GET' && path.startsWith('/api/stocktakes/')) return hasPermission(req.user, 'stocktake') ? next() : fail();
+  if (path === '/api/stocktakes' && method === 'POST') return hasPermission(req.user, 'stocktake') ? next() : fail();
+  if (path.startsWith('/api/stock-losses')) return hasPermission(req.user, 'stockLoss') ? next() : fail();
+  if (path.startsWith('/api/customers/') && path.includes('/receivables')) return hasPermission(req.user, 'receivables') ? next() : fail();
+  if (path.startsWith('/api/customer-receipts/')) return hasPermission(req.user, 'receivables') ? next() : fail();
+  if (path.startsWith('/api/suppliers') || path.startsWith('/api/purchase')) return fail();
+  if (path.startsWith('/api/orders/')) {
+    const id = integerId(path.match(/^\/api\/orders\/(\d+)/)?.[1]);
+    const order = id && db.prepare('SELECT type, audited FROM orders WHERE id = ?').get(id);
+    if (!order || order.type !== 'sale') return fail();
+    if (method === 'POST' && path.endsWith('/audit')) return hasPermission(req.user, 'saleAudit') ? next() : fail();
+    if (method === 'PUT' || method === 'DELETE') return hasPermission(req.user, 'saleCreate') ? next() : fail();
+    if (method === 'GET' && (path.endsWith('/voucher') || path.includes('/sales-lists/'))) return salesRead ? next() : fail();
+    return fail();
+  }
+  if (path === '/api/orders' && method === 'POST') return hasPermission(req.user, 'saleCreate') && req.body?.type === 'sale' ? next() : fail();
+  if (path.startsWith('/api/suspended-orders')) {
+    if (!hasPermission(req.user, 'saleCreate')) return fail();
+    if (method === 'POST') {
+      const data = req.body?.data || req.body;
+      if (data?.type !== 'sale') return fail();
+    }
+    return next();
+  }
+  if (path === '/api/products' || path.startsWith('/api/products/')) return hasPermission(req.user, 'productManage') ? next() : fail();
+  if (path === '/api/categories' || path.startsWith('/api/categories/') || path === '/api/units' || path.startsWith('/api/units/')) {
+    return hasPermission(req.user, 'productManage') ? next() : fail();
+  }
+  if (path.startsWith('/api/customers') || path.startsWith('/api/suppliers')) return fail();
+  if (path === '/api/settings' || path.startsWith('/api/settings/') || path === '/api/backup' || path === '/api/restore') return fail();
+  return fail();
+});
+app.use('/api/inventory-transforms', (_req, res) => sendError(res, '组装和拆卸功能已取消', 410));
 app.post('/api/account/change-password', limitAuthAttempts, (req, res) => {
+  if (req.user.kind === 'staff') {
+    const user = accountsDb.prepare('SELECT id, username, salt, password_hash, session_version FROM staff_users WHERE id = ?').get(req.user.id);
+    if (!passwordMatches(user, req.body?.currentPassword)) return sendError(res, '原密码不正确', 401);
+    if (!validPassword(req.body?.password)) return sendError(res, '密码须为 8-64 位，且同时包含字母和数字');
+    if (req.body.currentPassword === req.body.password) return sendError(res, '新密码不能与原密码相同');
+    const { salt, hash } = hashPassword(req.body.password);
+    accountsDb.prepare('UPDATE staff_users SET salt = ?, password_hash = ?, must_change_password = 0, session_version = session_version + 1 WHERE id = ?').run(salt, hash, user.id);
+    setSessionCookie(res, { ...req.user, session_version: user.session_version + 1 });
+    return res.json({ changed: true });
+  }
   const user = accountsDb.prepare('SELECT id, username, salt, password_hash, session_version FROM users WHERE id = ?').get(req.user.id);
   if (!passwordMatches(user, req.body?.currentPassword)) return sendError(res, '原密码不正确', 401);
   if (!validPassword(req.body?.password)) return sendError(res, '密码须为 8-64 位，且同时包含字母和数字');
@@ -547,6 +669,80 @@ function requireSuperAdmin(req, res, next) {
   if (!isSuperAdmin(req.user)) return sendError(res, '无权管理用户', 403);
   return next();
 }
+function requireLedgerAdmin(req, res, next) {
+  if (req.user.kind !== 'account') return sendError(res, '仅账套管理员可管理员工', 403);
+  return next();
+}
+app.get('/api/ledger/staff', requireLedgerAdmin, (req, res) => {
+  const users = accountsDb.prepare('SELECT id, username, enabled, permissions_json, created_at FROM staff_users WHERE owner_user_id = ? ORDER BY id')
+    .all(req.user.id)
+    .map((user) => ({ id: user.id, username: user.username, enabled: Boolean(user.enabled), permissions: parsePermissions(user.permissions_json), created_at: user.created_at }));
+  return res.json(users);
+});
+app.post('/api/ledger/staff', requireLedgerAdmin, (req, res) => {
+  const username = typeof req.body?.username === 'string' ? req.body.username.trim().toLowerCase() : '';
+  const password = req.body?.password;
+  let permissions = req.body?.permissions ?? Object.fromEntries(permissionKeys.map((key) => [key, false]));
+  if (!/^[a-z0-9_-]{3,32}$/.test(username)) return sendError(res, '员工账号名须为 3-32 位字母、数字、下划线或连字符');
+  if (!validPassword(password)) return sendError(res, '密码须为 8-64 位，且同时包含字母和数字');
+  if (!validPermissions(permissions)) return sendError(res, '员工权限配置无效');
+  permissions = Object.fromEntries(permissionKeys.map((key) => [key, permissions[key]]));
+  if (accountsDb.prepare('SELECT 1 FROM users WHERE username = ? UNION SELECT 1 FROM staff_users WHERE username = ?').get(username, username)) return sendError(res, '该账号名已被注册', 409);
+  const { salt, hash } = hashPassword(password);
+  try {
+    const result = accountsDb.prepare('INSERT INTO staff_users (owner_user_id,username,salt,password_hash,permissions_json) VALUES (?,?,?,?,?)')
+      .run(req.user.id, username, salt, hash, JSON.stringify(permissions));
+    const user = accountsDb.prepare('SELECT id, username, enabled, created_at FROM staff_users WHERE id = ?').get(result.lastInsertRowid);
+    return res.status(201).json({ ...user, enabled: Boolean(user.enabled), permissions });
+  } catch (error) {
+    if (error.code === 'SQLITE_CONSTRAINT_UNIQUE') return sendError(res, '该账号名已被注册', 409);
+    throw error;
+  }
+});
+app.put('/api/ledger/staff/:id/permissions', requireLedgerAdmin, (req, res) => {
+  const id = integerId(req.params.id);
+  const permissions = req.body?.permissions;
+  if (!id || !validPermissions(permissions)) return sendError(res, '员工权限配置无效');
+  const result = accountsDb.prepare('UPDATE staff_users SET permissions_json = ? WHERE id = ? AND owner_user_id = ?')
+    .run(JSON.stringify(Object.fromEntries(permissionKeys.map((key) => [key, permissions[key]]))), id, req.user.id);
+  if (!result.changes) return sendError(res, '员工不存在', 404);
+  return res.json({ updated: true });
+});
+app.put('/api/ledger/staff/:id', requireLedgerAdmin, (req, res) => {
+  const id = integerId(req.params.id);
+  const enabled = req.body?.enabled;
+  if (!id || typeof enabled !== 'boolean') return sendError(res, '员工状态无效');
+  const result = accountsDb.prepare('UPDATE staff_users SET enabled = ?, session_version = session_version + ? WHERE id = ? AND owner_user_id = ?')
+    .run(enabled ? 1 : 0, enabled ? 0 : 1, id, req.user.id);
+  if (!result.changes) return sendError(res, '员工不存在', 404);
+  return res.json({ updated: true });
+});
+app.post('/api/ledger/staff/:id/reset-password', requireLedgerAdmin, (req, res) => {
+  const id = integerId(req.params.id);
+  const user = id && accountsDb.prepare('SELECT id, enabled FROM staff_users WHERE id = ? AND owner_user_id = ?').get(id, req.user.id);
+  if (!user) return sendError(res, '员工不存在', 404);
+  if (!user.enabled) return sendError(res, '请先启用员工账号', 409);
+  const temporaryPassword = `A1${crypto.randomBytes(12).toString('hex')}`;
+  const { salt, hash } = hashPassword(temporaryPassword);
+  accountsDb.prepare('UPDATE staff_users SET salt = ?, password_hash = ?, must_change_password = 1, session_version = session_version + 1 WHERE id = ?').run(salt, hash, id);
+  return res.json({ temporaryPassword });
+});
+app.get('/api/admin/staff', requireSuperAdmin, (_req, res) => {
+  const users = accountsDb.prepare(`SELECT staff_users.id, staff_users.username, staff_users.enabled, staff_users.permissions_json,
+    staff_users.created_at, users.username AS owner_username
+    FROM staff_users JOIN users ON users.id = staff_users.owner_user_id ORDER BY users.username COLLATE NOCASE, staff_users.id`)
+    .all()
+    .map((user) => ({ id: user.id, username: user.username, owner_username: user.owner_username, enabled: Boolean(user.enabled), permissions: parsePermissions(user.permissions_json), created_at: user.created_at }));
+  return res.json(users);
+});
+app.put('/api/admin/staff/:id/permissions', requireSuperAdmin, (req, res) => {
+  const id = integerId(req.params.id);
+  const permissions = req.body?.permissions;
+  if (!id || !validPermissions(permissions)) return sendError(res, '员工权限配置无效');
+  const result = accountsDb.prepare('UPDATE staff_users SET permissions_json = ? WHERE id = ?').run(JSON.stringify(Object.fromEntries(permissionKeys.map((key) => [key, permissions[key]]))), id);
+  if (!result.changes) return sendError(res, '员工不存在', 404);
+  return res.json({ updated: true });
+});
 app.get('/api/admin/users', requireSuperAdmin, (_req, res) => {
   const users = accountsDb.prepare('SELECT id, username, enabled, created_at FROM users ORDER BY id').all().map((user) => ({ ...user, isSuperAdmin: isSuperAdmin(user) }));
   return res.json({ users, total: users.length, enabled: users.filter((user) => user.enabled).length });
@@ -571,15 +767,19 @@ app.post('/api/admin/users/:id/reset-password', requireSuperAdmin, (req, res) =>
   accountsDb.prepare('UPDATE users SET salt = ?, password_hash = ?, recovery_hash = NULL, must_change_password = 1, session_version = session_version + 1 WHERE id = ?').run(salt, hash, id);
   return res.json({ temporaryPassword });
 });
-app.get('/api/init', (_req, res) => {
+app.get('/api/init', (req, res) => {
   const settings = Object.fromEntries(db.prepare('SELECT key, value FROM settings').all().map(({ key, value }) => [key, value]));
-  const products = db.prepare('SELECT * FROM products ORDER BY name COLLATE NOCASE').all().map(serializeProduct);
-  const totals = db.prepare(`SELECT type, COUNT(*) AS count, COALESCE(SUM(total_cents),0) AS total FROM orders WHERE audited = 1 GROUP BY type`).all();
-  const orders = db.prepare('SELECT * FROM orders ORDER BY date DESC, id DESC LIMIT 8').all().map(serializeOrder);
-  const suppliers = db.prepare("SELECT suppliers.*, COALESCE(SUM(CASE WHEN orders.total_cents > orders.paid_cents THEN orders.total_cents - orders.paid_cents ELSE 0 END), 0) AS outstanding_cents FROM suppliers LEFT JOIN orders ON orders.party_id = suppliers.id AND orders.type = 'purchase' AND orders.audited = 1 GROUP BY suppliers.id ORDER BY suppliers.name COLLATE NOCASE").all().map((row) => ({ ...row, outstanding: asMoney(row.outstanding_cents), outstanding_cents: undefined }));
-  const customers = db.prepare("SELECT customers.*, COALESCE(SUM(CASE WHEN orders.total_cents > orders.paid_cents THEN orders.total_cents - orders.paid_cents ELSE 0 END), 0) AS outstanding_cents FROM customers LEFT JOIN orders ON orders.party_id = customers.id AND orders.type = 'sale' AND orders.audited = 1 GROUP BY customers.id ORDER BY customers.name COLLATE NOCASE").all().map((row) => ({ ...row, outstanding: asMoney(row.outstanding_cents), outstanding_cents: undefined }));
+  const canReadProducts = req.user.kind !== 'staff' || hasPermission(req.user, 'inventoryView', 'productManage', 'stocktake', 'stockLoss', 'saleCreate', 'saleAudit');
+  const canReadSales = req.user.kind !== 'staff' || hasPermission(req.user, 'saleCreate', 'saleAudit', 'receivables');
+  const products = canReadProducts ? db.prepare('SELECT * FROM products ORDER BY name COLLATE NOCASE').all().map(serializeProduct) : [];
+  const totals = canReadSales
+    ? db.prepare(`SELECT type, COUNT(*) AS count, COALESCE(SUM(total_cents),0) AS total FROM orders WHERE audited = 1 AND type = 'sale' GROUP BY type`).all()
+    : [];
+  const orders = canReadSales ? db.prepare("SELECT * FROM orders WHERE type = 'sale' ORDER BY date DESC, id DESC LIMIT 8").all().map(serializeOrder) : [];
+  const suppliers = req.user.kind === 'staff' ? [] : db.prepare("SELECT suppliers.*, COALESCE(SUM(CASE WHEN orders.total_cents > orders.paid_cents THEN orders.total_cents - orders.paid_cents ELSE 0 END), 0) AS outstanding_cents FROM suppliers LEFT JOIN orders ON orders.party_id = suppliers.id AND orders.type = 'purchase' AND orders.audited = 1 GROUP BY suppliers.id ORDER BY suppliers.name COLLATE NOCASE").all().map((row) => ({ ...row, outstanding: asMoney(row.outstanding_cents), outstanding_cents: undefined }));
+  const customers = canReadSales ? db.prepare("SELECT customers.*, COALESCE(SUM(CASE WHEN orders.total_cents > orders.paid_cents THEN orders.total_cents - orders.paid_cents ELSE 0 END), 0) AS outstanding_cents FROM customers LEFT JOIN orders ON orders.party_id = customers.id AND orders.type = 'sale' AND orders.audited = 1 GROUP BY customers.id ORDER BY customers.name COLLATE NOCASE").all().map((row) => ({ ...row, outstanding: asMoney(row.outstanding_cents), outstanding_cents: undefined })) : [];
   const categories = db.prepare('SELECT * FROM categories ORDER BY name COLLATE NOCASE, id').all();
-  return res.json({ settings, products, categories, units: db.prepare('SELECT * FROM units ORDER BY name').all(), suppliers, customers, orders, totals });
+  return res.json({ settings, products, categories: hasPermission(req.user, 'inventoryView', 'productManage', 'stocktake', 'stockLoss') ? categories : [], units: hasPermission(req.user, 'productManage') ? db.prepare('SELECT * FROM units ORDER BY name').all() : [], suppliers, customers, orders, totals });
 });
 app.get('/api/categories', (_req, res) => res.json(db.prepare('SELECT * FROM categories ORDER BY name COLLATE NOCASE, id').all()));
 app.post('/api/categories', (req, res) => {
@@ -832,13 +1032,16 @@ app.post('/api/suspended-orders', (req, res) => {
       typeof draft.removeVoucher !== 'boolean') return sendError(res, '挂单数据无效');
   if (draft.paymentVoucher && parsePaymentVoucher(draft.paymentVoucher).error) return sendError(res, '付款凭证无效');
   if (draft.paymentVoucher !== '' && typeof draft.paymentVoucher !== 'string') return sendError(res, '付款凭证无效');
-  const salesLists = draft.salesListVouchers === undefined ? [] : parseSalesListVouchers(draft.salesListVouchers);
+  const salesLists = draft.salesListVouchers === undefined ? { items: [] } : parseOrderAttachments(draft.salesListVouchers, '销售清单');
   if (salesLists.error) return sendError(res, salesLists.error);
+  const purchaseVouchers = draft.purchaseVouchers === undefined ? { items: [] } : parseOrderAttachments(draft.purchaseVouchers, '采购凭证');
+  if (purchaseVouchers.error) return sendError(res, purchaseVouchers.error);
+  if (purchaseVouchers.items.some((item) => item.id) || draft.type !== 'purchase' && purchaseVouchers.items.length) return sendError(res, '挂单采购凭证无效');
   const data = JSON.stringify({
     kind: 'order', type: draft.type, lines: draft.lines.map(({ productId, quantity: count, unitPrice }) => ({ productId, quantity: count, unitPrice })),
     partyId: draft.partyId, orderDate: draft.orderDate, paidAmount: draft.paidAmount, paymentMethod: draft.paymentMethod,
     paymentVoucher: draft.paymentVoucher, voucherName: draft.voucherName, removeVoucher: draft.removeVoucher,
-    salesListVouchers: draft.salesListVouchers || [], note: draft.note,
+    salesListVouchers: draft.salesListVouchers || [], purchaseVouchers: draft.purchaseVouchers || [], note: draft.note,
   });
   if (draft.suspendedId) {
     if (typeof draft.suspendedId !== 'string' || !Number.isSafeInteger(draft.suspendedVersion)) return sendError(res, '挂单标识无效');
@@ -860,6 +1063,8 @@ app.delete('/api/suspended-orders/:id', (req, res) => {
 app.get('/api/orders', (req, res) => {
   const conditions = [];
   const values = [];
+  if (req.user.kind === 'staff' && req.query.type === 'purchase') return sendError(res, '没有访问采购订单的权限', 403);
+  if (req.user.kind === 'staff') { conditions.push("type = 'sale'"); }
   if (['purchase', 'sale'].includes(req.query.type)) { conditions.push('type = ?'); values.push(req.query.type); }
   const from = dateValue(req.query.from);
   const to = dateValue(req.query.to);
@@ -874,10 +1079,16 @@ app.get('/api/orders', (req, res) => {
     if (!salesListsByOrder.has(voucher.order_id)) salesListsByOrder.set(voucher.order_id, []);
     salesListsByOrder.get(voucher.order_id).push({ id: voucher.id, fileName: voucher.fileName });
   }
+  const purchaseVouchers = db.prepare('SELECT id, order_id, file_name AS fileName FROM order_purchase_vouchers ORDER BY id').all();
+  const purchaseVouchersByOrder = new Map();
+  for (const voucher of purchaseVouchers) {
+    if (!purchaseVouchersByOrder.has(voucher.order_id)) purchaseVouchersByOrder.set(voucher.order_id, []);
+    purchaseVouchersByOrder.get(voucher.order_id).push({ id: voucher.id, fileName: voucher.fileName });
+  }
   const items = db.prepare(`SELECT order_items.* FROM order_items JOIN orders ON orders.id = order_items.order_id ${where}`).all(...values);
   const byOrder = new Map();
   for (const item of items) { if (!byOrder.has(item.order_id)) byOrder.set(item.order_id, []); byOrder.get(item.order_id).push({ ...item, unit_price: asMoney(item.unit_price_cents), cost: asMoney(item.cost_cents), subtotal: asMoney(item.subtotal_cents), cost_cents: undefined }); }
-  return res.json(orders.map((order) => ({ ...order, items: byOrder.get(order.id) || [], sales_list_vouchers: salesListsByOrder.get(order.id) || [] })));
+  return res.json(orders.map((order) => ({ ...order, items: byOrder.get(order.id) || [], sales_list_vouchers: salesListsByOrder.get(order.id) || [], purchase_vouchers: purchaseVouchersByOrder.get(order.id) || [] })));
 });
 app.post('/api/orders', (req, res) => {
   const { type, partyId: rawPartyId, date: rawDate, note = '', items: rawItems, paidAmount: rawPaidAmount = 0, paymentMethod: rawPaymentMethod = '' } = req.body || {};
@@ -885,9 +1096,12 @@ app.post('/api/orders', (req, res) => {
   if (suspendedId !== undefined && (typeof suspendedId !== 'string' || !Number.isSafeInteger(suspendedVersion))) return sendError(res, '挂单标识无效');
   const voucher = req.body?.paymentVoucher === undefined || req.body.paymentVoucher === null ? null : parsePaymentVoucher(req.body.paymentVoucher);
   if (voucher?.error) return sendError(res, voucher.error);
-  const salesLists = req.body?.salesListVouchers === undefined ? { items: [] } : parseSalesListVouchers(req.body.salesListVouchers);
+  const salesLists = req.body?.salesListVouchers === undefined ? { items: [] } : parseOrderAttachments(req.body.salesListVouchers, '销售清单');
   if (salesLists.error) return sendError(res, salesLists.error);
   if (salesLists.items.some((item) => item.id)) return sendError(res, '新订单不能使用已有销售清单');
+  const purchaseVouchers = req.body?.purchaseVouchers === undefined ? { items: [] } : parseOrderAttachments(req.body.purchaseVouchers, '采购凭证');
+  if (purchaseVouchers.error) return sendError(res, purchaseVouchers.error);
+  if (purchaseVouchers.items.some((item) => item.id)) return sendError(res, '新订单不能使用已有采购凭证');
   const date = dateValue(rawDate);
   if (!['purchase', 'sale'].includes(type)) return sendError(res, '单据类型无效');
   if (!date) return sendError(res, '请选择有效单据日期');
@@ -922,6 +1136,7 @@ app.post('/api/orders', (req, res) => {
   const paymentMethod = paid === 0 ? (type === 'sale' ? '未收款' : '未付款') : text(rawPaymentMethod, 30);
   if (paid > 0 && !paymentMethods.includes(paymentMethod)) return sendError(res, `请选择有效的${type === 'sale' ? '收款' : '付款'}方式`);
   if (type === 'purchase' && salesLists.items.length) return sendError(res, '采购订单不能上传销售清单');
+  if (type !== 'purchase' && purchaseVouchers.items.length) return sendError(res, '销售订单不能上传采购凭证');
   if (type === 'sale' && voucher && (paid === 0 || paymentMethod === '现金')) return sendError(res, '收款凭证仅用于已结账的非现金销售单');
   try {
     const create = db.transaction(() => {
@@ -933,7 +1148,8 @@ app.post('/api/orders', (req, res) => {
       const result = db.prepare('INSERT INTO orders (number,type,date,party_id,party_name,total_cents,paid_cents,planned_paid_cents,payment_method,audited,note) VALUES (?,?,?,?,?,?,?,?,?,?,?)').run(number, type, date, party.id, party.name, total, 0, paid, paymentMethod, 0, text(note, 500));
       const orderId = Number(result.lastInsertRowid);
       saveOrderVoucher(orderId, voucher);
-      saveOrderSalesLists(orderId, salesLists.items);
+      saveOrderAttachments(orderId, salesLists.items, 'order_sales_lists', '销售清单');
+      saveOrderAttachments(orderId, purchaseVouchers.items, 'order_purchase_vouchers', '采购凭证');
       const insertItem = db.prepare('INSERT INTO order_items (order_id,product_id,product_name,specification,unit,quantity,unit_price_cents,cost_cents,subtotal_cents) VALUES (?,?,?,?,?,?,?,?,?)');
       for (const line of lines) {
         insertItem.run(orderId, line.product.id, line.product.name, line.product.specification, line.product.unit, line.quantity, line.unitPrice, line.product.cost_cents, line.subtotal);
@@ -947,11 +1163,21 @@ function applyOrderAudit(order) {
   const items = db.prepare('SELECT * FROM order_items WHERE order_id = ?').all(order.id);
   const direction = order.type === 'purchase' ? 1 : -1;
   for (const item of items) {
-    const product = db.prepare('SELECT name, stock FROM products WHERE id = ?').get(item.product_id);
+    const product = db.prepare('SELECT name, stock, cost_cents FROM products WHERE id = ?').get(item.product_id);
     if (!product || order.type === 'sale' && product.stock < item.quantity) {
       throw new Error(`${product?.name || '商品'} 库存不足，无法审核订单`);
     }
-    db.prepare('UPDATE products SET stock = stock + ? WHERE id = ?').run(direction * item.quantity, item.product_id);
+    if (order.type === 'purchase') {
+      const newStock = product.stock + item.quantity;
+      const newCost = newStock > 0
+        ? Math.round((product.stock * product.cost_cents + item.quantity * item.unit_price_cents) / newStock)
+        : product.cost_cents;
+      db.prepare('UPDATE products SET stock = ?, cost_cents = ? WHERE id = ?').run(newStock, newCost, item.product_id);
+      db.prepare('UPDATE order_items SET prior_cost_cents = ?, prior_stock = ? WHERE id = ?')
+        .run(item.prior_cost_cents ?? product.cost_cents, item.prior_stock ?? product.stock, item.id);
+    } else {
+      db.prepare('UPDATE products SET stock = stock - ? WHERE id = ?').run(item.quantity, item.product_id);
+    }
     db.prepare('INSERT INTO stock_movements (product_id,order_id,kind,quantity_delta,note) VALUES (?,?,?,?,?)')
       .run(item.product_id, order.id, order.type, direction * item.quantity, order.number);
   }
@@ -980,8 +1206,11 @@ app.put('/api/orders/:id', (req, res) => {
   const voucher = !hasVoucherChange || req.body.paymentVoucher === null ? null : parsePaymentVoucher(req.body.paymentVoucher);
   if (voucher?.error) return sendError(res, voucher.error);
   const hasSalesListsChange = Object.hasOwn(req.body || {}, 'salesListVouchers');
-  const salesLists = !hasSalesListsChange ? { items: [] } : parseSalesListVouchers(req.body.salesListVouchers);
+  const salesLists = !hasSalesListsChange ? { items: [] } : parseOrderAttachments(req.body.salesListVouchers, '销售清单');
   if (salesLists.error) return sendError(res, salesLists.error);
+  const hasPurchaseVouchersChange = Object.hasOwn(req.body || {}, 'purchaseVouchers');
+  const purchaseVouchers = !hasPurchaseVouchersChange ? { items: [] } : parseOrderAttachments(req.body.purchaseVouchers, '采购凭证');
+  if (purchaseVouchers.error) return sendError(res, purchaseVouchers.error);
   const date = dateValue(rawDate);
   if (type !== existing.type) return sendError(res, '单据类型无效');
   if (!date) return sendError(res, '请选择有效单据日期');
@@ -1022,6 +1251,7 @@ app.put('/api/orders/:id', (req, res) => {
   const paymentMethod = paid === 0 ? (type === 'sale' ? '未收款' : '未付款') : text(rawPaymentMethod, 30);
   if (paid > 0 && !paymentMethods.includes(paymentMethod)) return sendError(res, `请选择有效的${type === 'sale' ? '收款' : '付款'}方式`);
   if (type === 'purchase' && salesLists.items.length) return sendError(res, '采购订单不能上传销售清单');
+  if (type !== 'purchase' && purchaseVouchers.items.length) return sendError(res, '销售订单不能上传采购凭证');
   if (type === 'sale' && voucher && (paid === 0 || paymentMethod === '现金')) return sendError(res, '收款凭证仅用于已结账的非现金销售单');
   try {
     const update = db.transaction(() => {
@@ -1031,7 +1261,8 @@ app.put('/api/orders/:id', (req, res) => {
       db.prepare('UPDATE orders SET date = ?, party_id = ?, party_name = ?, total_cents = ?, planned_paid_cents = ?, payment_method = ?, note = ? WHERE id = ?')
         .run(date, party.id, party.name, total, paid, paymentMethod, text(note, 500), id);
       if (hasVoucherChange) saveOrderVoucher(id, voucher);
-      if (hasSalesListsChange) saveOrderSalesLists(id, salesLists.items);
+      if (hasSalesListsChange) saveOrderAttachments(id, salesLists.items, 'order_sales_lists', '销售清单');
+      if (hasPurchaseVouchersChange) saveOrderAttachments(id, purchaseVouchers.items, 'order_purchase_vouchers', '采购凭证');
       return existing.reversed
         ? applyOrderAudit(existing)
         : db.prepare('SELECT * FROM orders WHERE id = ?').get(id);
@@ -1050,7 +1281,7 @@ app.post('/api/orders/:id/reverse', (req, res) => {
   if (existing.type === 'purchase' && db.prepare('SELECT 1 FROM supplier_payment_allocations WHERE order_id = ? LIMIT 1').get(id)) return sendError(res, '该采购单已有付款记录，不能反审核', 409);
   try {
     const reverse = db.transaction(() => {
-      const items = db.prepare('SELECT product_id, product_name, quantity FROM order_items WHERE order_id = ?').all(id);
+      const items = db.prepare('SELECT product_id, product_name, quantity, unit_price_cents, prior_cost_cents, prior_stock FROM order_items WHERE order_id = ?').all(id);
       const laterOrder = db.prepare(`SELECT later.number FROM orders AS later
         JOIN order_items AS later_item ON later_item.order_id = later.id
         WHERE later.audited = 1
@@ -1063,17 +1294,54 @@ app.post('/api/orders/:id/reverse', (req, res) => {
       if (laterOrder) {
         throw new Error(`商品已有后续已审核订单 ${laterOrder.number}，不能反审核该订单`);
       }
+      const purchaseMovement = db.prepare('SELECT MAX(id) AS id FROM stock_movements WHERE order_id = ?').get(id).id;
+      const laterLoss = purchaseMovement && db.prepare(`SELECT stock_movements.note AS number FROM stock_movements
+        WHERE stock_movements.kind = 'stock_loss' AND stock_movements.id > ?
+          AND EXISTS (
+            SELECT 1 FROM order_items AS current_item
+            WHERE current_item.order_id = ? AND current_item.product_id = stock_movements.product_id
+          )
+        LIMIT 1`).get(purchaseMovement, id);
+      if (laterLoss) throw new Error(`商品已有后续已审核报损单 ${laterLoss.number}，不能反审核该订单`);
+      const laterStocktake = purchaseMovement && db.prepare(`SELECT stock_movements.note AS number FROM stock_movements
+        WHERE stock_movements.kind = 'stocktake' AND stock_movements.id > ?
+          AND EXISTS (
+            SELECT 1 FROM order_items AS current_item
+            WHERE current_item.order_id = ? AND current_item.product_id = stock_movements.product_id
+          )
+        LIMIT 1`).get(purchaseMovement, id);
+      if (laterStocktake) throw new Error(`商品已有后续盘点单 ${laterStocktake.number}，不能反审核该订单`);
+      const laterTransform = purchaseMovement && db.prepare(`SELECT stock_movements.note AS number FROM stock_movements
+        WHERE stock_movements.transform_id IS NOT NULL AND stock_movements.id > ?
+          AND EXISTS (
+            SELECT 1 FROM order_items AS current_item
+            WHERE current_item.order_id = ? AND current_item.product_id = stock_movements.product_id
+          )
+        LIMIT 1`).get(purchaseMovement, id);
+      if (laterTransform) throw new Error(`商品已有后续组装/拆卸单 ${laterTransform.number}，不能反审核该订单`);
       const direction = existing.type === 'purchase' ? -1 : 1;
       const stockDeltas = new Map();
+      const purchaseValues = new Map();
+      const originalCosts = new Map();
       for (const item of items) {
         stockDeltas.set(item.product_id, (stockDeltas.get(item.product_id) || 0) + direction * item.quantity);
+        if (existing.type === 'purchase') {
+          purchaseValues.set(item.product_id, (purchaseValues.get(item.product_id) || 0) + item.quantity * item.unit_price_cents);
+          if (item.prior_cost_cents !== null && !originalCosts.has(item.product_id)) originalCosts.set(item.product_id, item.prior_cost_cents);
+        }
       }
       for (const [productId, delta] of stockDeltas) {
-        const product = db.prepare('SELECT stock, name FROM products WHERE id = ?').get(productId);
+        const product = db.prepare('SELECT stock, name, cost_cents FROM products WHERE id = ?').get(productId);
         if (!product || product.stock + delta < 0) {
           throw new Error(`${product?.name || '商品'} 当前库存不足，无法反审核该采购订单`);
         }
-        db.prepare('UPDATE products SET stock = stock + ? WHERE id = ?').run(delta, productId);
+        const remainingStock = product.stock + delta;
+        const remainingCost = existing.type === 'purchase' && originalCosts.has(productId)
+          ? originalCosts.get(productId)
+          : existing.type === 'purchase' && remainingStock > 0
+          ? Math.max(0, Math.round((product.stock * product.cost_cents - purchaseValues.get(productId)) / remainingStock))
+          : product.cost_cents;
+        db.prepare('UPDATE products SET stock = ?, cost_cents = ? WHERE id = ?').run(remainingStock, remainingCost, productId);
       }
       db.prepare('UPDATE stock_movements SET order_id = NULL, note = ? WHERE order_id = ?')
         .run(`${existing.number} 已反审核`, id);
@@ -1117,6 +1385,17 @@ app.get('/api/orders/:orderId/sales-lists/:voucherId', (req, res) => {
   res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(voucher.file_name)}`);
   return res.type(voucher.mime_type).send(Buffer.from(voucher.data_base64, 'base64'));
 });
+app.get('/api/orders/:orderId/purchase-vouchers/:voucherId', (req, res) => {
+  const orderId = integerId(req.params.orderId);
+  const voucherId = integerId(req.params.voucherId);
+  if (!orderId || !voucherId) return sendError(res, '采购凭证编号无效');
+  const voucher = db.prepare('SELECT file_name, mime_type, data_base64 FROM order_purchase_vouchers WHERE order_id = ? AND id = ?').get(orderId, voucherId);
+  if (!voucher) return sendError(res, '该采购凭证不存在', 404);
+  res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(voucher.file_name)}`);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'private, no-store');
+  return res.type(voucher.mime_type).send(Buffer.from(voucher.data_base64, 'base64'));
+});
 app.get('/api/stock', (_req, res) => res.json(db.prepare('SELECT * FROM products ORDER BY name COLLATE NOCASE').all().map(serializeProduct)));
 app.get('/api/stock/movements', (req, res) => {
   const from = dateValue(req.query.from); const to = dateValue(req.query.to);
@@ -1126,6 +1405,131 @@ app.get('/api/stock/movements', (req, res) => {
   if (to) { clauses.push("date(stock_movements.created_at) <= ?"); values.push(to); }
   const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
   return res.json(db.prepare(`SELECT stock_movements.id, stock_movements.product_id, stock_movements.order_id, stock_movements.kind, stock_movements.quantity_delta, stock_movements.note, stock_movements.created_at, COALESCE(products.name, stock_movements.product_name) AS product_name, COALESCE(products.unit, stock_movements.product_unit) AS unit FROM stock_movements LEFT JOIN products ON products.id = stock_movements.product_id ${where} ORDER BY stock_movements.id DESC LIMIT 500`).all(...values));
+});
+function serializeStockLoss(row) {
+  const items = db.prepare('SELECT stock_loss_items.*, COALESCE(products.unit, stock_loss_items.unit) AS current_unit FROM stock_loss_items LEFT JOIN products ON products.id = stock_loss_items.product_id WHERE stock_loss_id = ? ORDER BY stock_loss_items.id').all(row.id);
+  return {
+    ...row,
+    audited: row.audited !== 0,
+    total: asMoney(row.total_cents),
+    total_cents: undefined,
+    items: items.map((item) => ({ ...item, unit: item.unit || item.current_unit, cost: asMoney(item.cost_cents), cost_cents: undefined, current_unit: undefined })),
+    has_voucher: Boolean(db.prepare('SELECT 1 FROM stock_loss_vouchers WHERE stock_loss_id = ?').get(row.id)),
+  };
+}
+function parseStockLossItems(rawItems) {
+  if (!Array.isArray(rawItems) || rawItems.length < 1 || rawItems.length > 200) throw new Error('请至少填写一个报损商品');
+  const rows = [];
+  const quantities = new Map();
+  for (const line of rawItems) {
+    const productId = integerId(line?.productId);
+    const count = quantity(line?.quantity);
+    const product = productId && db.prepare('SELECT * FROM products WHERE id = ?').get(productId);
+    if (!product || count === null) throw new Error('报损商品或数量无效');
+    quantities.set(product.id, (quantities.get(product.id) || 0) + count);
+    rows.push({ product, quantity: count });
+  }
+  for (const [productId, count] of quantities) {
+    const product = db.prepare('SELECT name, stock FROM products WHERE id = ?').get(productId);
+    if (count > product.stock) throw new Error(`“${product.name}”库存不足：当前库存 ${product.stock}，报损数量 ${count}`);
+  }
+  return rows;
+}
+function saveStockLoss(lossId, reqBody, replace = false) {
+  const date = dateValue(reqBody?.date);
+  if (!date) throw new Error('请选择有效报损日期');
+  if (typeof reqBody?.note !== 'string' || reqBody.note.length > 500) throw new Error('报损备注不能超过 500 字');
+  const rows = parseStockLossItems(reqBody.items);
+  const hasVoucher = Object.hasOwn(reqBody || {}, 'voucher');
+  const parsedVoucher = hasVoucher ? parsePaymentVoucher(reqBody.voucher?.dataUrl) : null;
+  if (hasVoucher && (typeof reqBody.voucher?.fileName !== 'string' || !reqBody.voucher.fileName.trim() || reqBody.voucher.fileName.length > 255)) throw new Error('报损商品图片文件名无效');
+  if (parsedVoucher?.error) throw new Error(parsedVoucher.error);
+  if (!replace && !parsedVoucher) throw new Error('请提交报损商品图片');
+  const save = db.transaction(() => {
+    const number = replace ? db.prepare('SELECT number FROM stock_losses WHERE id = ?').get(lossId).number : nextNumber('BS', date, 'stock_losses');
+    if (replace) {
+      db.prepare('UPDATE stock_losses SET date = ?, note = ? WHERE id = ? AND audited = 0').run(date, text(reqBody.note, 500), lossId);
+      db.prepare('DELETE FROM stock_loss_items WHERE stock_loss_id = ?').run(lossId);
+    } else {
+      const result = db.prepare('INSERT INTO stock_losses (number,date,note) VALUES (?,?,?)').run(number, date, text(reqBody.note, 500));
+      lossId = Number(result.lastInsertRowid);
+    }
+    const insert = db.prepare('INSERT INTO stock_loss_items (stock_loss_id,product_id,product_name,specification,unit,quantity,cost_cents) VALUES (?,?,?,?,?,?,?)');
+    let total = 0;
+    for (const row of rows) {
+      const amount = Math.round(row.quantity * row.product.cost_cents);
+      total += amount;
+      insert.run(lossId, row.product.id, row.product.name, row.product.specification, row.product.unit, row.quantity, row.product.cost_cents);
+    }
+    db.prepare('UPDATE stock_losses SET total_cents = ? WHERE id = ?').run(total, lossId);
+    if (parsedVoucher) {
+      db.prepare('INSERT INTO stock_loss_vouchers (stock_loss_id,file_name,mime_type,data_base64) VALUES (?,?,?,?) ON CONFLICT(stock_loss_id) DO UPDATE SET file_name=excluded.file_name, mime_type=excluded.mime_type, data_base64=excluded.data_base64')
+        .run(lossId, reqBody.voucher.fileName.trim(), parsedVoucher.mimeType, parsedVoucher.dataBase64);
+    }
+    return serializeStockLoss(db.prepare('SELECT * FROM stock_losses WHERE id = ?').get(lossId));
+  });
+  return save();
+}
+app.get('/api/stock-losses', (_req, res) => res.json(db.prepare('SELECT * FROM stock_losses ORDER BY date DESC, id DESC').all().map(serializeStockLoss)));
+app.post('/api/stock-losses', (req, res) => {
+  try { return res.status(201).json(saveStockLoss(null, req.body)); }
+  catch (error) { return sendError(res, error.message); }
+});
+app.put('/api/stock-losses/:id', (req, res) => {
+  const id = integerId(req.params.id);
+  const existing = id && db.prepare('SELECT * FROM stock_losses WHERE id = ?').get(id);
+  if (!existing) return sendError(res, '报损单不存在', 404);
+  if (existing.audited) return sendError(res, '已审核报损单不可编辑', 409);
+  try { return res.json(saveStockLoss(id, req.body, true)); }
+  catch (error) { return sendError(res, error.message); }
+});
+app.post('/api/stock-losses/:id/audit', (req, res) => {
+  const id = integerId(req.params.id);
+  const loss = id && db.prepare('SELECT * FROM stock_losses WHERE id = ?').get(id);
+  if (!loss) return sendError(res, '报损单不存在', 404);
+  if (loss.audited) return sendError(res, '该报损单已经审核', 409);
+  try {
+    const audit = db.transaction(() => {
+      if (!db.prepare('SELECT 1 FROM stock_loss_vouchers WHERE stock_loss_id = ?').get(id)) throw new Error('报损商品图片不存在，请先编辑补充图片');
+      const items = db.prepare('SELECT * FROM stock_loss_items WHERE stock_loss_id = ?').all(id);
+      const totals = new Map();
+      let total = 0;
+      for (const item of items) {
+        const product = db.prepare('SELECT id, name, stock, cost_cents FROM products WHERE id = ?').get(item.product_id);
+        if (!product) throw new Error(`${item.product_name} 已不存在，无法审核报损单`);
+        totals.set(product.id, (totals.get(product.id) || 0) + item.quantity);
+        if ((totals.get(product.id) || 0) > product.stock) throw new Error(`“${product.name}”库存不足：当前库存 ${product.stock}，报损数量 ${totals.get(product.id)}`);
+      }
+      for (const item of items) {
+        const product = db.prepare('SELECT cost_cents FROM products WHERE id = ?').get(item.product_id);
+        const amount = Math.round(item.quantity * product.cost_cents);
+        total += amount;
+        db.prepare('UPDATE stock_loss_items SET cost_cents = ? WHERE id = ?').run(product.cost_cents, item.id);
+        db.prepare('UPDATE products SET stock = stock - ? WHERE id = ?').run(item.quantity, item.product_id);
+        db.prepare("INSERT INTO stock_movements (product_id,kind,quantity_delta,note) VALUES (?,'stock_loss',?,?)")
+          .run(item.product_id, -item.quantity, loss.number);
+      }
+      db.prepare('UPDATE stock_losses SET audited = 1, total_cents = ? WHERE id = ?').run(total, id);
+      return serializeStockLoss(db.prepare('SELECT * FROM stock_losses WHERE id = ?').get(id));
+    });
+    return res.json(audit());
+  } catch (error) { return sendError(res, error.message, 409); }
+});
+app.delete('/api/stock-losses/:id', (req, res) => {
+  const id = integerId(req.params.id);
+  const loss = id && db.prepare('SELECT * FROM stock_losses WHERE id = ?').get(id);
+  if (!loss) return sendError(res, '报损单不存在', 404);
+  if (loss.audited) return sendError(res, '已审核报损单不可删除', 409);
+  db.prepare('DELETE FROM stock_losses WHERE id = ?').run(id);
+  return res.json({ deleted: true, number: loss.number });
+});
+app.get('/api/stock-losses/:id/voucher', (req, res) => {
+  const id = integerId(req.params.id);
+  const voucher = id && db.prepare('SELECT * FROM stock_loss_vouchers WHERE stock_loss_id = ?').get(id);
+  if (!voucher) return sendError(res, '该报损单没有商品图片', 404);
+  res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(voucher.file_name)}`);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  return res.type(voucher.mime_type).send(Buffer.from(voucher.data_base64, 'base64'));
 });
 app.post('/api/stocktakes', (req, res) => {
   const date = dateValue(req.body?.date);
@@ -1177,7 +1581,7 @@ app.get('/api/stocktakes/:id', (req, res) => {
   return res.json({ ...stocktake, items });
 });
 
-const backupTables = ['settings','units','categories','suppliers','customers','products','orders','customer_receipts','customer_receipt_allocations','customer_receipt_vouchers','supplier_payments','supplier_payment_allocations','order_items','order_vouchers','order_sales_lists','stock_movements','stocktakes','stocktake_items','suspended_orders'];
+const backupTables = ['settings','units','categories','suppliers','customers','products','orders','customer_receipts','customer_receipt_allocations','customer_receipt_vouchers','supplier_payments','supplier_payment_allocations','order_items','order_vouchers','order_sales_lists','order_purchase_vouchers','inventory_transforms','inventory_transform_items','stock_movements','stocktakes','stocktake_items','stock_losses','stock_loss_items','stock_loss_vouchers','suspended_orders'];
 app.get('/api/backup', (_req, res) => {
   const backup = { format: 'jxc-backup', version: 1, createdAt: new Date().toISOString(), data: Object.fromEntries(backupTables.map((table) => [table, db.prepare(`SELECT * FROM ${table}`).all()])) };
   res.setHeader('Content-Disposition', `attachment; filename="jxc-backup-${new Date().toISOString().slice(0,10)}.json"`);
@@ -1185,13 +1589,14 @@ app.get('/api/backup', (_req, res) => {
 });
 app.post('/api/restore', (req, res) => {
   const backup = req.body;
-  const optionalTables = ['categories', 'order_vouchers', 'order_sales_lists', 'customer_receipts', 'customer_receipt_allocations', 'customer_receipt_vouchers', 'supplier_payments', 'supplier_payment_allocations', 'suspended_orders'];
+  const optionalTables = ['categories', 'order_vouchers', 'order_sales_lists', 'order_purchase_vouchers', 'customer_receipts', 'customer_receipt_allocations', 'customer_receipt_vouchers', 'supplier_payments', 'supplier_payment_allocations', 'inventory_transforms', 'inventory_transform_items', 'stock_losses', 'stock_loss_items', 'stock_loss_vouchers', 'suspended_orders'];
   if (backup?.format !== 'jxc-backup' || backup.version !== 1 || !backup.data || backupTables.filter((table) => !optionalTables.includes(table)).some((table) => !Array.isArray(backup.data[table])) || optionalTables.some((table) => backup.data[table] !== undefined && !Array.isArray(backup.data[table]))) return sendError(res, '备份文件格式不受支持');
   try {
     const restore = db.transaction(() => {
       db.pragma('defer_foreign_keys = ON');
       for (const table of [...backupTables].reverse()) db.prepare(`DELETE FROM ${table}`).run();
-      const columns = { settings: ['key','value'], units: ['id','name'], categories: ['id','name','created_at'], suppliers: ['id','name','contact','phone','email','address','note','created_at'], customers: ['id','name','contact','phone','email','address','note','created_at'], products: ['id','sku','name','specification','unit','category_id','cost_cents','price_cents','stock','threshold','stock_alert_enabled','note','created_at'], orders: ['id','number','type','date','party_id','party_name','total_cents','paid_cents','planned_paid_cents','payment_method','audited','reversed','note','created_at'], customer_receipts: ['id','customer_id','date','total_cents','payment_method','note','created_at'], customer_receipt_allocations: ['id','receipt_id','order_id','amount_cents'], customer_receipt_vouchers: ['receipt_id','mime_type','data_base64'], supplier_payments: ['id','supplier_id','date','total_cents','payment_method','note','created_at'], supplier_payment_allocations: ['id','payment_id','order_id','amount_cents'], order_items: ['id','order_id','product_id','product_name','specification','unit','quantity','unit_price_cents','cost_cents','subtotal_cents'], order_vouchers: ['order_id','mime_type','data_base64'], order_sales_lists: ['id','order_id','file_name','mime_type','data_base64'], stock_movements: ['id','product_id','order_id','kind','quantity_delta','note','created_at'], stocktakes: ['id','number','date','category_id','note','created_at'], stocktake_items: ['id','stocktake_id','product_id','product_name','expected','counted','difference'], suspended_orders: ['id','version','data'] };
+      const columns = { settings: ['key','value'], units: ['id','name'], categories: ['id','name','created_at'], suppliers: ['id','name','contact','phone','email','address','note','created_at'], customers: ['id','name','contact','phone','email','address','note','created_at'], products: ['id','sku','name','specification','unit','category_id','cost_cents','price_cents','stock','threshold','stock_alert_enabled','note','created_at'], orders: ['id','number','type','date','party_id','party_name','total_cents','paid_cents','planned_paid_cents','payment_method','audited','reversed','note','created_at'], customer_receipts: ['id','customer_id','date','total_cents','payment_method','note','created_at'], customer_receipt_allocations: ['id','receipt_id','order_id','amount_cents'], customer_receipt_vouchers: ['receipt_id','mime_type','data_base64'], supplier_payments: ['id','supplier_id','date','total_cents','payment_method','note','created_at'], supplier_payment_allocations: ['id','payment_id','order_id','amount_cents'], order_items: ['id','order_id','product_id','product_name','specification','unit','quantity','unit_price_cents','cost_cents','subtotal_cents','prior_cost_cents','prior_stock'], order_vouchers: ['order_id','mime_type','data_base64'], order_sales_lists: ['id','order_id','file_name','mime_type','data_base64'], inventory_transforms: ['id','number','type','date','parent_product_id','parent_product_name','parent_unit','parent_quantity','audited','reversed','voided','prior_parent_cost_cents','prior_parent_stock','note','created_at'], inventory_transform_items: ['id','transform_id','product_id','product_name','specification','unit','quantity','cost_cents'], stock_movements: ['id','product_id','order_id','transform_id','kind','quantity_delta','note','created_at'], stocktakes: ['id','number','date','category_id','note','created_at'], stocktake_items: ['id','stocktake_id','product_id','product_name','expected','counted','difference'], stock_losses: ['id','number','date','audited','total_cents','note','created_at'], stock_loss_items: ['id','stock_loss_id','product_id','product_name','specification','unit','quantity','cost_cents'], stock_loss_vouchers: ['stock_loss_id','file_name','mime_type','data_base64'], suspended_orders: ['id','version','data'] };
+      columns.order_purchase_vouchers = ['id','order_id','file_name','mime_type','data_base64'];
       columns.stock_movements.push('product_name', 'product_unit');
       const categoryInsert = db.prepare('INSERT INTO categories (id,name,created_at) VALUES (?,?,?)');
       for (const row of backup.data.categories || []) categoryInsert.run(row.id, row.name, row.created_at || new Date().toISOString());
